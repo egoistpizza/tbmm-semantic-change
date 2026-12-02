@@ -1,0 +1,17 @@
+# Python 3.10+
+requests>=2.31
+pyyaml>=6.0
+numpy>=1.26
+pandas>=2.1
+pyarrow>=14
+scipy>=1.11
+scikit-learn>=1.4
+pot>=0.9            # Wasserstein distance (optimal transport)
+matplotlib>=3.8
+transformers>=4.40
+torch>=2.2          # install the CUDA build from https://pytorch.org for GPU support
+zemberek-python>=0.2.3
+# Optional alternative lemmatizer (GPU-heavy):
+# trankit>=1.1
+umap-learn>=0.5
+tqdm>=4.66

@@ -1,0 +1,13 @@
+# Environment
+.venv/
+__pycache__/
+*.pyc
+
+# Data, results and logs (rebuilt by the pipeline)
+data/
+results/
+logs/
+
+# Local backups
+*.bak
+*.bak[0-9]

@@ -1,0 +1,375 @@
+# TBMM diachronic LSC pipeline configuration.
+# Paths are relative to this file's directory unless absolute.
+
+paths:
+  raw_dir: data/raw              # 00: scraped transcripts (JSONL.gz shards per term)
+  raw_html_dir: data/raw_html    # 00: optional verbatim HTML archive (gzip)
+  interim_dir: data/interim      # 01: turns + target usages
+  embed_dir: data/embeddings     # 02: vectors + metadata per lemma
+  slice_dir: data/slices         # 03: slice definitions + final samples
+  results_dir: results           # 04/05: metrics, change points, plots
+  log_dir: logs
+
+period:
+  start_year: 2000
+  end_year: 2026
+
+scrape:
+  base_url: https://www.tbmm.gov.tr
+  terms: [21, 22, 23, 24, 25, 26, 27, 28]
+  max_legislative_years: 6       # probe YasamaYili=1..N for each term
+  delay_seconds: 1.5             # politeness delay between requests
+  jitter_seconds: 0.75
+  timeout_seconds: 60
+  max_retries: 8
+  max_delay_seconds: 15          # adaptive slow-down ceiling when the site reports overload
+  soft_error_retries: 3          # tries per URL when TBMM serves its "service unavailable" image
+  throttle_pause_seconds: 300    # pause when 3+ different pages in a row are unavailable
+  respect_robots_txt: true
+  keep_raw_html: true
+  # Preference when one sitting appears more than once (e.g. provisional and printed versions).
+  status_preference: ["Basılmış", "Tam", "Geçici", "Ham"]
+
+preprocess:
+  # Sittings whose text is letter-spaced ("ulus la ra ra sı", "Tür ki ye"): words are split into
+  # syllables, which creates false target hits. These sittings are skipped.
+  exclude_sittings: [22-4-122, 22-4-123, 22-4-124, 22-4-125, 22-4-126, 22-4-130, 22-5-002, 22-5-032,
+                     23-1-001, 23-1-002, 23-1-006]
+  drop_government_turns: false  # ministers / PM / VP (not MPs after 2018); kept but labelled by default
+  drop_committee_turns: false   # committee chairs and spokespeople (usually MPs)
+  min_turn_chars: 20
+  context_sentences: 1           # sentences of context on each side, same turn only
+  max_context_chars: 1200
+  lemmatizer: zemberek           # zemberek (parallel CPU) | trankit (single-process GPU) | none
+  keep_rule_only: true           # keep matches the lemmatizer disputes unless it reads them as verbs
+  allowed_upos: [NOUN, PROPN, ADJ]
+  trankit_cache_dir: ~/.cache/trankit
+  entity_policy_default: exclude # exclude | tag   (per-pattern override in entity_patterns)
+
+embed:
+  model_name: dbmdz/bert-base-turkish-cased
+  layers: [8, 9, 10]             # hidden_states indices (0 = embedding layer)
+  target_handling: [toklem]      # any of: raw, toklem, rootspan
+  max_length: 256                # word pieces incl. [CLS]/[SEP]
+  batch_size: 64                 # fits an 8 GB GPU in fp16; auto-halves on OOM
+  max_per_year: 2000             # cap per (lemma, year) before encoding, random sample (bounds GPU time)
+  fp16: true
+  seed: 13
+
+cluster:                         # 02 stage 2: per-lemma word sense induction
+  fit_total: 1500                # fixed-size, year-balanced fit sample (BIC prefers larger k as n grows)
+  fit_per_year: 300              # used only if fit_total is unset
+  min_usages: 100                # lemmas with fewer usages are not clustered
+  reduction: pca                 # pca (default, validated) | umap (over-split synthetic senses)
+  pca_components: 20
+  umap_components: 5             # used only when reduction: umap
+  stability_runs: 5              # independent fit samples used by the stability criterion
+  stability_frac: 0.8            # each stability fit uses an 80% subsample of a fresh fit sample
+  stability_min_ari: 0.8         # keep k only if refits at that k agree (mean ARI) at least this much
+  min_cluster_share: 0.05        # keep k only if every sense holds at least this share of usages
+  umap_neighbors: 30
+  umap_min_dist: 0.0             # 0.0 keeps clusters compact (recommended for clustering)
+  k_max: 8
+  min_cluster_size: 20           # caps k_max at n_fit / 20
+  covariance_type: full          # full | diag | tied | spherical
+  n_init: 3
+  reg_covar: 0.0001
+  bic_tolerance: 10.0            # smallest k with BIC within 10 of the best (ΔBIC < 10 is not decisive)
+  n_prototypes: 10               # central sentences per sense in sense_interpretations.json
+  n_keywords: 15
+  seed: 13
+
+slicing:
+  min_count: 50                  # minimum usages for a year to stand alone
+  slice_cap: 300                 # max usages per slice used in quantification
+  equalize: true                 # downsample all slices of a lemma to the same n
+  baseline: first_slice          # first_slice | years (then baseline_years is used)
+  baseline_years: [2000, 2002]   # inclusive range, only for baseline: years
+
+quantify:
+  methods: [gmm]                 # gmm = senses from 02 (PCA+GMM/BIC); add kmeans / ap to re-cluster here
+  distribution: soft             # soft: mean GMM posterior per slice | hard: cluster counts
+  kmeans_k_range: [2, 8]
+  kmeans_stability_resamples: 10
+  kmeans_stability_frac: 0.8
+  ap_max_fit_n: 6000             # AP is O(n^2); fit on a subsample above this size
+  ap_min_cluster_size: 10        # Montariol et al. (2021) filtering
+  n_permutations: 200            # JSD null: initial permutations (slice labels shuffled)
+  max_permutations: 20000        # adaptive extension so small p-values survive FDR correction
+  n_bootstrap: 200               # JSD confidence intervals
+  n_keywords: 12
+  n_prototypes: 5
+  seed: 13
+
+changepoint:
+  series: [cos_baseline, apd_corrected]   # sense-free (primary); jsd_corrected = interpretation only
+  normalize: controls            # controls: minus the per-year control mean | across_lemmas | none
+  abrupt_metric: apd             # adjacent-pair test: apd (sense-free) | jsd
+  method: gmm                    # results directory of 04 (results/<variant>/<method>)
+  n_permutations: 1000           # permutation (bootstrap) iterations per change-point test
+  min_segment: 2                 # minimum slices on each side of a break
+  alpha: 0.05
+  correction: fdr_bh             # fdr_bh: significance by q-value | none: raw p < alpha (more false breaks)
+  max_breaks: 3                  # binary segmentation depth
+  make_plots: true
+
+# ---------------------------------------------------------------------------------------
+# SET A: semantic-shift targets (01 -> 05). lemma -> family (stored in the 'axis' column).
+# Each family holds the core words plus related words.
+# Thin lemmas (many years < 50 usages) are kept but flagged as low confidence in reports:
+# sığınmacı, küreselleşme, göçmen, mülteci, yardımlaşma.
+# 'küresellik' itself occurs 4 times in 2000-2026, so 'küresel' is the head of that family.
+# ---------------------------------------------------------------------------------------
+targets:
+  toplum: toplum
+  halk: halk
+  vatandaş: halk
+  yurttaş: halk
+  aile: aile
+  hane: aile
+  insan: insan
+  insanlık: insan
+  dayanışma: dayanışma
+  yardımlaşma: dayanışma
+  eşitlik: eşitlik
+  eşitsizlik: eşitlik
+  hakkaniyet: eşitlik
+  kamuoyu: kamuoyu
+  kamu: kamuoyu
+  küresel: küresellik
+  küreselleşme: küresellik
+  refah: refah
+  yoksulluk: refah
+  birey: birey
+  bireysel: birey
+  gençlik: gençlik
+  genç: gençlik
+  kültür: kültür
+  medeniyet: kültür
+  gelenek: kültür
+  kuşak: kuşak_nesil
+  nesil: kuşak_nesil
+  millet: millet
+  ulus: millet
+  birlik: birlik
+  beraberlik: birlik
+  bütünlük: birlik
+  kardeşlik: birlik
+  göç: göç
+  göçmen: göç
+  mülteci: göç
+  sığınmacı: göç
+
+# Pooled concepts: analysed in 02-05 as one unit (usages of all members, each embedded with its
+# own lemma via toklem), in addition to the member lemmas. Members not in `targets` are
+# extracted by 01 only to feed the pool ("pool-only").
+concepts:
+  küresellik: {family: küresellik, members: [küresel, küreselleşme, global, globalleşme]}
+  göç_birleşik: {family: göç, members: [göç, göçmen, mülteci, sığınmacı]}
+  kuşak_nesil: {family: kuşak_nesil, members: [kuşak, nesil]}
+
+# Control lemmas (semantically stable everyday nouns) that 01-05 process alongside the targets; they
+# calibrate what "normal" drift looks like (05 --normalize controls). Chosen from
+# a two-round screening of 140 candidates (tools/screen_controls.py; results/controls/): per-million CV
+# <= 0.33 (2000-2025), capitalised mid-sentence share <= 0.10, nearest-neighbour concentration <= 0.15,
+# procedural share <= 0.05, n >= 1000, and a reading of 30 random sentences per word (literal use).
+#   bina 21k, kitap 12k | mektup 3.3k | otobüs 3.0k, kamyon 2.2k, kahve 1.3k
+# No candidate above 40k passed. Rejected after reading: kapı, duvar, kalem (bütçe kalemi), tablo, araç,
+# taş (matches taşıma), araba and çiçek (borderline). The first-run controls (göz, saat, ayak, ...) were
+# dropped because they are mostly idiomatic or procedural in TBMM.
+controls: [bina, kitap, mektup, otobüs, kamyon, kahve]
+
+# Party lineages for comparisons over time (tools/within_party_check.py). The raw party_guess labels
+# stay unchanged; a lineage merges a party with its direct successors.
+# 'HDP-DEM çizgisi': HDP -> Yeşil Sol Parti (2023 election list) -> HEDEP -> DEM PARTİ.
+# The '+DTP-BDP' variant also adds the earlier predecessors (sensitivity check only).
+party_lineages:
+  HDP-DEM çizgisi: [HDP, YEŞİL SOL PARTİ, HEDEP, DEM PARTİ]
+party_lineages_sensitivity:
+  HDP-DEM çizgisi (+DTP-BDP): [DTP, BDP, HDP, YEŞİL SOL PARTİ, HEDEP, DEM PARTİ]
+
+# Named entities and institutional names that contain target words.
+# Matching runs on lowercased, circumflex-stripped text; the last word may carry suffixes.
+# A target occurrence is affected when it lies inside a match.
+# Rule: a target inside a PROPER NOUN (party, institution, state or country
+# name, law, committee, holiday, organisation, person) is dropped (action: exclude). A target inside
+# a common phrase or slogan that is not a proper noun (e.g. "yerli ve milli") is kept (action: tag).
+entity_patterns:
+  # --- Parliament, parties and alliances ---
+  - {name: tbmm, pattern: "(türkiye\\s+)?(büyük\\s+)?millet\\s+meclis\\w*", action: exclude}
+  - {name: chp, pattern: "cumhuriyet\\s+halk\\s+parti\\w*", action: exclude}
+  - {name: akp, pattern: "adalet\\s+ve\\s+kalkınma\\s+parti\\w*", action: exclude}
+  - {name: adalet_partisi, pattern: "adalet\\s+parti\\w*", action: exclude}
+  - {name: dem, pattern: "halkların\\s+eşitlik\\s+ve\\s+demokrasi\\s+parti\\w*", action: exclude}
+  - {name: hdp_hdk, pattern: "halkların\\s+demokratik\\s+(parti|kongre)\\w*", action: exclude}
+  - {name: dehap_hadep, pattern: "(demokratik\\s+halk|halkın\\s+demokrasi)\\s+parti\\w*", action: exclude}
+  - {name: dtp_dtk, pattern: "demokratik\\s+toplum\\s+(parti|kongre)\\w*", action: exclude}
+  - {name: refah_party, pattern: "(yeniden\\s+)?refah\\s+parti\\w*", action: exclude}
+  - {name: emek_party_platform, pattern: "emek\\s+(parti|platform)\\w*", action: exclude}
+  - {name: vatan_party, pattern: "vatan\\s+parti\\w*", action: exclude}
+  - {name: millet_party, pattern: "millet\\s+parti\\w*", action: exclude}
+  - {name: odp_hakpar_ozdep, pattern: "(özgürlük\\s+ve\\s+(dayanışma|demokrasi)|hak\\s+ve\\s+özgürlükler)\\s+parti\\w*", action: exclude}
+  - {name: dhkpc, pattern: "halk\\s+kurtuluş\\s+(parti|cephe)\\w*", action: exclude}
+  - {name: millet_ittifaki, pattern: "millet\\s+ittifak\\w*", action: exclude}
+  # --- People ---
+  - {name: devlet_bahceli, pattern: "devlet\\s+bahçeli\\w*", action: exclude}
+  - {name: ahmet_turk, pattern: "ahmet\\s+türk\\b\\S*", action: exclude}
+  - {name: hikmet_sami_turk, pattern: "hikmet\\s+sami\\s+türk\\b\\S*", action: exclude}
+  # --- State, country and international organisation names ---
+  - {name: turkiye_cumhuriyeti, pattern: "türkiye\\s+cumhuriyet\\w*", action: exclude}
+  - {name: country_cumhuriyeti, pattern: "(kuzey\\s+kıbrıs\\s+türk|azerbaycan|çin\\s+halk|iran\\s+islam|irak|suriye\\s+arap|kore(\\s+demokratik\\s+halk)?|federal\\s+almanya|kırgız|kazakistan|özbekistan|türkmenistan|tacikistan|gürcistan|ermenistan|(kuzey\\s+)?makedonya|moldova|çek|slovak|tataristan|başkurdistan|dağıstan|nahçıvan\\s+özerk)\\s+cumhuriyet\\w*", action: exclude}
+  - {name: abd, pattern: "(amerika\\s+)?birleşik\\s+devletler\\w*", action: exclude}
+  - {name: bdt_tdt, pattern: "(bağımsız|türk)\\s+devletler\\w*\\s+(topluluğ|teşkilat)\\w*", action: exclude}
+  - {name: isid, pattern: "irak\\s+(ve\\s+)?şam\\s+islam\\s+devlet\\w*", action: exclude}
+  - {name: birlesmis_milletler, pattern: "birleşmiş\\s+milletler\\w*|milletler\\s+cemiyet\\w*", action: exclude}
+  - {name: agit, pattern: "avrupa\\s+güvenlik\\s+ve\\s+işbirliği\\s+teşkilat\\w*", action: exclude}
+  - {name: guvenlik_konseyi, pattern: "güvenlik\\s+konsey\\w*", action: exclude}
+  # --- State institutions, offices and agencies ---
+  - {name: devlet_bakani, pattern: "devlet\\s+bakan\\w*", action: exclude}
+  - {name: devlet_agencies, pattern: "devlet\\s+(planlama|demir\\s*yolları|su\\s+işleri|hava\\s+meydanları|malzeme\\s+ofisi|tiyatro|opera|meteoroloji|denetleme\\s+kurulu|istatistik|arşiv|personel\\s+başkanlığ)\\w*", action: exclude}
+  - {name: dgm, pattern: "devlet\\s+güvenlik\\s+mahkeme\\w*", action: exclude}
+  - {name: anayasa_institutions, pattern: "anayasa\\s+(uzlaşma\\s+)?(mahkeme|komisyon)\\w*", action: exclude}
+  - {name: cumhuriyet_savcisi, pattern: "cumhuriyet\\s+(baş)?savcı\\w*", action: exclude}
+  - {name: cumhuriyet_institutions, pattern: "cumhuriyet\\s+(senato|üniversite|gazete|bayram|meydan)\\w*", action: exclude}
+  - {name: adalet_institutions, pattern: "adalet\\s+(bakan|komisyon|akademi|divan)\\w*", action: exclude}
+  - {name: mgk, pattern: "milli\\s+güvenlik\\s+kurul\\w*", action: exclude}
+  - {name: sgk, pattern: "sosyal\\s+güvenlik\\s+kurumu\\w*", action: exclude}
+  - {name: sahil_guvenlik, pattern: "sahil\\s+güvenli[kğ]\\w*", action: exclude}
+  - {name: firsat_esitligi_komisyonu, pattern: "(kadın\\s+erkek\\s+)?fırsat\\s+eşitliği\\s+komisyon\\w*", action: exclude}
+  - {name: turk_institutions, pattern: "türk\\s+(silahlı\\s+kuvvetleri|telekom|hava\\s+yolları|hava\\s+kurum|lirası|ceza\\s+kanun|ticaret\\s+kanun|medeni\\s+kanun|dil\\s+kurum|tarih\\s+kurum|kızılay|standartları|tabipleri\\s+birliğ|patent|eximbank|bayrağı\\s+kanun)\\w*", action: exclude}
+  - {name: union_names, pattern: "(türk|hizmet)\\s*-\\s*iş\\b\\S*", action: exclude}
+  - {name: kurt_hizbullah, pattern: "kürt\\s+hizbullah\\w*", action: exclude}
+  - {name: halk_institutions, pattern: "halk\\s+(bankası|eğitim\\s+merkez|sağlığı\\s+kurum|tv)\\w*", action: exclude}
+  - {name: millet_bahcesi, pattern: "millet\\s+(bahçe|kıraathane)\\w*", action: exclude}
+  # --- Laws ---
+  - {name: tmk, pattern: "terörle\\s+mücadele\\s+(kanun|daire)\\w*", action: exclude}
+  - {name: cozum_sureci_kanunu, pattern: "terör\\s+ve\\s+şiddetin\\s+sona\\s+erdirilmesi\\w*", action: exclude}
+  # --- Common phrases and slogans (not proper nouns): kept and tagged ---
+  - {name: yerli_ve_milli, pattern: "yerli\\s+ve\\s+milli\\w*", action: tag}
+  # --- Names containing set A/B words (lowercase fallbacks; capitalised names are also
+  #     caught by the generic proper_noun_heads rule below) ---
+  - {name: avrupa_birligi, pattern: "(türkiye\\s*-\\s*)?avrupa\\s+birliğ\\w*", action: exclude}
+  - {name: other_unions, pattern: "(sovyetler|afrika|arap|avrasya|körfez)\\s+birliğ\\w*", action: exclude}
+  - {name: professional_unions, pattern: "(türkiye\\s+)?(barolar|belediyeler|tabipleri|odalar\\s+ve\\s+borsalar|ziraat\\s+odaları|mühendis\\s+ve\\s+mimar\\s+odaları)\\s+birliğ\\w*", action: exclude}
+  - {name: bbp, pattern: "büyük\\s+birlik\\s+parti\\w*", action: exclude}
+  - {name: milli_birlik_komitesi, pattern: "milli\\s+birlik\\s+komite\\w*", action: exclude}
+  - {name: milli_birlik_kardeslik_projesi, pattern: "milli\\s+birlik\\s+ve\\s+kardeşlik\\s+proje\\w*", action: exclude}
+  - {name: kardeslik_komisyonu, pattern: "kardeşlik\\s+ve\\s+demokrasi\\s+komisyon\\w*", action: exclude}
+  - {name: avrupa_parlamentosu, pattern: "avrupa\\s+(konseyi\\s+parlamenter\\s+meclis|parlamento)\\w*", action: exclude}
+  - {name: aihm_aihs, pattern: "avrupa\\s+insan\\s+hakları\\s+(mahkeme|sözleşme|komisyon)\\w*", action: exclude}
+  - {name: insan_haklari_institutions, pattern: "(türkiye\\s+)?insan\\s+hakları\\s+(ve\\s+eşitlik\\s+)?(komisyon|kurum|derneğ|vakf|eylem\\s+plan|evrensel\\s+beyanname)\\w*|insan\\s+haklarını\\s+inceleme\\s+komisyon\\w*", action: exclude}
+  - {name: istiklal_names, pattern: "istiklal\\s+(marş|savaş|harb|madalya|cadde|mahkeme)\\w*|(kurtuluş|birinci\\s+dünya|ikinci\\s+dünya|dünya|soğuk)\\s+savaş\\w*", action: exclude}
+  - {name: kusak_yol, pattern: "(bir\\s+)?kuşak\\s+(ve\\s+|bir\\s+|-\\s*)?yol\\w*", action: exclude}
+  - {name: ministries_social, pattern: "(aile\\s+ve\\s+sosyal\\s+(politikalar|hizmetler)|aile,?\\s+çalışma\\s+ve\\s+sosyal\\s+hizmetler|aile|gençlik\\s+ve\\s+spor|kültür(\\s+ve\\s+turizm)?|milli\\s+eğitim|sağlık|çalışma\\s+ve\\s+sosyal\\s+güvenlik)\\s+bakan\\w*", action: exclude}
+  - {name: genclik_spor_institutions, pattern: "gençlik\\s+ve\\s+spor\\s+(genel\\s+müdürlüğ|bayram|komisyon|il\\s+müdürlüğ)\\w*|aile\\s+ve\\s+gençlik\\s+fon\\w*|gençliğe\\s+hitabe\\w*", action: exclude}
+  - {name: kultur_institutions, pattern: "atatürk\\s+kültür(\\s+merkez|,?\\s+dil\\s+ve\\s+tarih)\\w*", action: exclude}
+  - {name: dayanisma_institutions, pattern: "sosyal\\s+yardımlaşma(yı)?\\s+ve\\s+dayanışma(yı)?\\s+(teşvik\\s+)?(fon|vakf|genel\\s+müdürlüğ)\\w*|emek\\s+ve\\s+dayanışma\\s+(gün|bayram)\\w*|milli\\s+dayanışma\\s+(ve\\s+toplumsal\\s+bütünleşme|kampanya)\\w*", action: exclude}
+  - {name: toplum_programs, pattern: "toplum\\s+yararına\\s+(çalışma\\s+)?program\\w*|toplum\\s+destekli\\s+polislik\\w*", action: exclude}
+  - {name: esitlik_institutions, pattern: "kadın\\s+erkek\\s+eşitliği\\s+komisyon\\w*", action: exclude}
+  - {name: goc_institutions, pattern: "(il\\s+)?göç\\s+idare\\w*|göç\\s+kurulu\\w*|mülteciler\\s+(yüksek\\s+)?komiserliğ\\w*", action: exclude}
+  - {name: world_days, pattern: "dünya\\s+(mülteciler|göçmenler|çevre|gıda|aile|barış|kültür|sağlık|tarım|emek|insan\\s+hakları)\\s+gün\\w*", action: exclude}
+  - {name: milli_egitim_komisyonu, pattern: "milli\\s+eğitim,?\\s+kültür,?\\s+gençlik\\s+ve\\s+spor\\s+(komisyon|bakan)\\w*", action: exclude}
+  # Case-sensitive patterns (original text): party and place names that are also common words.
+  - {name: dyp, pattern: "Doğru\\s+Yol\\w*|DOĞRU\\s+YOL\\w*", action: exclude, case_sensitive: true}
+  - {name: refahyol, pattern: "Refah(?:\\s*-\\s*|\\s+)(?:Yol|DYP)\\w*|Refahyol\\w*|REFAHYOL\\w*", action: exclude, case_sensitive: true}
+  - {name: genc_district, pattern: "Bingöl\\S*\\s+Genç\\w*|Genç\\s+(?:ilçe|Kale)\\w*", action: exclude, case_sensitive: true}
+  - {name: genclik_spor_titles, pattern: "Gençlik\\s+ve\\s+Spor\\S*|GENÇLİK\\s+VE\\s+SPOR\\S*", action: exclude, case_sensitive: true}
+  - {name: rural_agencies, pattern: "Toprak\\s*-?\\s*Su\\b\\S*|Yol\\s*-?\\s*Su\\s*-?\\s*Elektrik\\S*", action: exclude, case_sensitive: true}
+  # 'iş birliği' (cooperation) is a compound, not a use of birlik. It was written 'işbirliği' (no
+  # birlik match) until 2005 and 'iş birliği' from 2006, which made birlik drift. Excluded
+  # although it is not a proper noun.
+  - {name: gumruk_birligi, pattern: "(avrupa\\s+)?gümrük\\s+birliğ\\w*", action: exclude}   # EU-Turkey Customs Union (proper noun)
+  - {name: is_birligi, pattern: "\\biş\\s+birli[kğ]\\w*", action: exclude}
+  # --- Common phrases (not proper nouns): kept and tagged ---
+  - {name: birlik_ve_beraberlik, pattern: "birlik\\s+ve\\s+beraberli\\w*", action: tag}
+  - {name: milli_birlik, pattern: "(milli|ulusal)\\s+birli[kğ]\\w*", action: tag}
+  - {name: insan_haklari, pattern: "insan\\s+hakları\\w*", action: tag}
+  - {name: firsat_esitligi, pattern: "fırsat\\s+eşitliğ\\w*", action: tag}
+  - {name: sivil_toplum, pattern: "sivil\\s+toplum\\w*", action: tag}
+  - {name: kamu_yarari, pattern: "kamu\\s+yarar\\w*", action: tag}
+
+# ---------------------------------------------------------------------------------------
+# Generic proper-noun rule (applied to the original-case sentence, both sets).
+# A run of capitalised words (joined by spaces, hyphens or 've'/'ile'; a word with an apostrophe
+# suffix ends the run) in which a word after the first starts with one of these heads (normalised:
+# lowercase, no circumflex, no apostrophe) is a proper noun: every target inside it is dropped.
+# Examples: Avrupa Birliği, Millî Eğitim Bakanlığı, On Birinci Kalkınma Planı, İstiklal Marşı.
+# A head that is itself a target form with a 1st/2nd person possessive ('Birliğimiz') does not count.
+# ---------------------------------------------------------------------------------------
+proper_noun_heads: [
+  bakanlığ, bakanlık, bakanı, bakanın, bakana, bakanlar, partisi, partili, partisin, kurumu, kurumun,
+  kurulu, kurulun, kurultay, komisyon, kanun, yasası, yasasın, müdürlüğ, müdürü, başkanlığ, başkanı,
+  başkanın, başkanvekil, müsteşar, harekat, operasyon, planı, planın, programı, programın, projesi,
+  projesin, stratejisi, fonu, fonun, vakfı, vakfın, derneğ, merkezi, merkezin, örgütü, örgütün, teşkilat,
+  konseyi, konseyin, mahkeme, sözleşmesi, sözleşmesin, anlaşması, anlaşmasın, antlaşması, beyanname,
+  bildirge, bildirisi, deklarasyon, protokolü, marşı, marşın, günü, günün, haftası, bayramı, bayramın,
+  yılı, ödülü, platform, kongre, cephesi, ittifak, sendika, konfederasyon, odası, odaları, ajansı,
+  enstitü, üniversite, fakülte, hastanesi, lisesi, caddesi, mahallesi, köprüsü, madalya, savaşı, savaşın,
+  harbi, harbin, birliği, birliğin, birliğe, idaresi, idaresin, idareleri, devrimi, hitabe, komutanlığ,
+  sekreterliğ, komiserliğ, kamp, kapısı, kooperatif, kodeks, endeks, panel, cumhuriyeti, cumhuriyetin,
+  yönetmeliğ, genelge, raporu, seferberliğ, hamlesi, fuarı, festival, zirve, konferans, forum, grubu,
+  grubun, hareketi, hareketin, girişimi, topluluğ, ofisi, bankası, borsası, şirketi, gazetesi, kupası,
+  birlikleri, birliklerin, şurası, şurasın]
+
+# Targets that are also personal names: dropped when capitalised mid-sentence and followed by another
+# capitalised word that is not a head (Kamer Genç, Ahmet Kuşak, Atila Emek, Afet Güneş).
+name_like_lemmas: [genç, kuşak, emek, afet]
+# Capitalised forms of these lemmas after the first word of a sentence are proper nouns
+# (province 'Ordu'; 'Refah' = Refah Partisi or Rafah).
+capitalised_exclude: {ordu: province, refah: party_or_rafah}  # mid-sentence capitalised only
+
+# Procedural templates (normalised text): targets inside them are dropped.
+template_patterns:
+  - {name: meclis_baskanligi, pattern: "meclis\\s+başkan(ı|lığ|vekil|lık\\s+divan)\\w*"}
+  - {name: meclis_arastirmasi, pattern: "meclis\\s+(araştırma|soruşturma)\\w*"}
+  - {name: meclis_ictuzugu, pattern: "meclis\\s+içtüzü\\w*"}
+  - {name: meclis_tutanak, pattern: "meclis\\s+(tutanak|kayıt)\\w*"}
+  - {name: bilgisine_sun, pattern: "(kamuoyu\\w*|meclis\\w*|genel\\s+kurul\\w*)(\\s*,?\\s*(ve\\s+)?(kamuoyu\\w*|meclis\\w*|genel\\s+kurul\\w*))*\\s+bilgi\\w*\\s+sun\\w*"}
+  - {name: cevre_circles, pattern: "(bazı|belli|kimi|birtakım|bir\\s+takım|çeşitli|malum|siyasi|uluslararası|ilgili)\\s+çevre(ler|leri|lerin|lere|lerde|lerden|lerce|leriyle)\\b|yakın\\s+çevre\\w*"}
+
+# Honorific formulas are REDUCED, not dropped: the honorific words directly
+# before a target are deleted from the speech text and the target is kept as an ordinary usage
+# ("aziz milletimiz" -> "milletimiz"). Sentences that are only a salutation are removed earlier
+# as procedural sentences.
+honorific_reduction:
+  enabled: true
+  honorifics: [aziz, yüce, asil, necip, kahraman, değerli, kıymetli, muhterem, sevgili, saygıdeğer, şanlı, soylu]
+  restricted: [büyük]          # removed only before a 1st-person-plural possessive form or 'Meclis'
+  # Target forms: a 1st-person-plural possessive of these words, or any form of Meclis / Parlamento.
+  possessive_bases: [milleti, halkı, toplumu, gençliği, gençleri, vatandaşları, yurttaşları, aile, ordu, meclisi, parlamento]
+  any_form: [meclis, parlamento]
+
+# ---------------------------------------------------------------------------------------
+# SET B: text mining only (06_text_mining.py): frequencies, collocations, relations; no shift.
+# Phrases: all words but the last are fixed (normalised); the last word inflects.
+# ---------------------------------------------------------------------------------------
+mining:
+  window: 5                  # collocation window (tokens on each side, within the sentence)
+  min_collocate_freq: 10     # in the node window (pooled periods use the same threshold)
+  top_collocates: 50
+  min_pair_sentences: 10     # relations: minimum co-occurring sentences for NPMI
+  alpha: 0.05
+  partial_years: [2026]      # flagged; trends are also reported without them
+  families:
+    teknoloji_dijital: {lemmas: [teknoloji, dijital, dijitalleşme, internet, bilişim, yazılım, siber], phrases: ["yapay zeka"]}
+    sosyal_devlet: {phrases: ["sosyal devlet", "sosyal yardım", "sosyal güvenlik", "sosyal politika", "sosyal hizmet"]}
+    saglik_hizmetleri: {lemmas: [sağlık, hastane, hekim, doktor], phrases: ["sağlık hizmet"]}
+    egitim: {lemmas: [eğitim, öğretim, okul, öğretmen, öğrenci, üniversite, müfredat]}
+    cevre: {lemmas: [çevre, doğa, kirlilik, atık, orman]}
+    iklim: {lemmas: [iklim, karbon, emisyon, kuraklık], phrases: ["iklim değişiklik", "küresel ısınma"]}
+    sanayi: {lemmas: [sanayi, endüstri, fabrika], phrases: ["organize sanayi bölge"]}
+    uretim: {lemmas: [üretim, üretici, imalat, verimlilik]}
+    emek: {lemmas: [emek, emekçi, işçi, sendika, istihdam, işsizlik, işgücü], phrases: ["iş güç", "asgari ücret"]}
+    dogal_kaynaklar: {lemmas: [maden], phrases: ["doğal kaynak", "tabii kaynak", "su kaynak"]}
+    afet: {lemmas: [afet, deprem, sel, yangın], phrases: ["kentsel dönüşüm"]}
+    tarim_gida: {lemmas: [tarım, gıda, çiftçi, köylü, hayvancılık], phrases: ["gıda güvenlik"]}
+    kalkinma: {lemmas: [kalkınma, yatırım, büyüme], phrases: ["bölgesel kalkınma", "sürdürülebilir kalkınma", "kalkınma ajans"]}
+    enerji: {lemmas: [enerji, elektrik, petrol, doğalgaz, nükleer, akaryakıt], phrases: ["doğal gaz", "yenilenebilir enerji"]}
+    devlet: {lemmas: [devlet]}
+    meclis: {lemmas: [meclis, parlamento]}
+    politika: {lemmas: [politika, siyaset], phrases: ["dış politika"]}
+    guvenlik: {lemmas: [güvenlik, asayiş], phrases: ["kamu güvenlik", "milli güvenlik", "ulusal güvenlik"]}
+    milli_savunma: {lemmas: [ordu], phrases: ["milli savunma", "ulusal savunma", "savunma sanayi"]}
+    bagimsizlik: {lemmas: [bağımsızlık, egemenlik, istiklal], phrases: ["tam bağımsızlık"]}
+    yargi_bagimsizligi: {phrases: ["yargı bağımsızlık"]}
+    a_rare: {lemmas: [cemiyet, küresellik, globalizm, bireysellik, bireycilik, muhacir, ensar]}
